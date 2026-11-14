@@ -843,7 +843,14 @@ static int init(void) {
     maxevents++;
 
     has_inkernel_module = !access(INKERNEL_MINFREE_PATH, W_OK);
-    use_inkernel_interface = has_inkernel_module && !is_go_device;
+    /* B8000: this kernel has no working memory cgroup (CONFIG_MEMCG is off),
+     * so the userspace lmkd has neither /dev/memcg/memory.pressure_level nor
+     * per-app accounting to drive it.  With ro.config.low_ram=true lmkd also
+     * treats the device as "Go" and zeroes the in-kernel minfree/adj, which
+     * leaves the system with no low memory killer at all: cached apps pile up
+     * until the device swaps itself to death and heavy apps ANR.
+     * Prefer the in-kernel driver whenever it is present. */
+    use_inkernel_interface = has_inkernel_module;
 
     if (use_inkernel_interface) {
         ALOGI("Using in-kernel low memory killer interface");
