@@ -15,6 +15,7 @@
  */
 
 #include "builtins.h"
+#include "b8000_dbg.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -890,9 +891,10 @@ static int do_installkey(const std::vector<std::string>& args) {
 }
 
 static int do_init_user0(const std::vector<std::string>& args) {
-    std::vector<std::string> exec_args = {"exec", "/system/bin/vdc", "--wait", "cryptfs",
-                                          "init_user0"};
-    return do_exec(exec_args);
+    // B8000: vold 在这套 bring-up 环境下起不来，vdc --wait 会永久阻塞。
+    // 我们跑的是明文 /data，暂时不需要 FBE 密钥，直接跳过。
+    b8000_dbg("B8000: skip init_user0 (bring-up, no FBE)");
+    return 0;
 }
 
 const BuiltinFunctionMap::Map& BuiltinFunctionMap::map() const {

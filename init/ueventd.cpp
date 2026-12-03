@@ -228,6 +228,12 @@ DeviceHandler CreateDeviceHandler() {
                                std::bind(ParsePermissionsLine, _1, _2, nullptr, &dev_permissions));
 
     parser.ParseConfig("/ueventd.rc");
+    // B8000: 8.1 的 ueventd 只读 /ueventd.rc、/vendor/ueventd.rc、/odm/ueventd.rc，
+    // 不再读 /ueventd.${ro.hardware}.rc，所以把设备专属规则显式读进来。
+    {
+        std::string hw = android::base::GetProperty("ro.hardware", "");
+        if (!hw.empty()) parser.ParseConfig("/ueventd." + hw + ".rc");
+    }
     parser.ParseConfig("/vendor/ueventd.rc");
     parser.ParseConfig("/odm/ueventd.rc");
 

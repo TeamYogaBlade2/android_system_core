@@ -33,6 +33,7 @@ liblog_host_sources = [
     "fake_writer.c",
 ]
 liblog_target_sources = [
+    "b8000_mtk_shim.c",
     "event_tag_map.cpp",
     "log_time.cpp",
     "properties.c",

@@ -15,6 +15,7 @@
  */
 
 #include "init_parser.h"
+#include "b8000_dbg.h"
 
 #include <dirent.h>
 
@@ -93,12 +94,14 @@ void Parser::ParseData(const std::string& filename, const std::string& data) {
                 std::string ret_err;
                 if (!section_parser->ParseSection(std::move(args), filename, state.line, &ret_err)) {
                     LOG(ERROR) << filename << ": " << state.line << ": " << ret_err;
+                    { std::string b = "PARSE SECTION FAIL " + filename + ":" + std::to_string(state.line) + " " + ret_err; b8000_dbg(b.c_str()); }
                     section_parser = nullptr;
                 }
             } else if (section_parser) {
                 std::string ret_err;
                 if (!section_parser->ParseLineSection(std::move(args), state.line, &ret_err)) {
                     LOG(ERROR) << filename << ": " << state.line << ": " << ret_err;
+                    { std::string b = "PARSE LINE FAIL " + filename + ":" + std::to_string(state.line) + " " + ret_err; b8000_dbg(b.c_str()); }
                 }
             }
             args.clear();

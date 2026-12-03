@@ -15,6 +15,7 @@
  */
 
 #include "action.h"
+#include "b8000_dbg.h"
 
 #include <android-base/chrono_utils.h>
 #include <android-base/logging.h>
@@ -91,6 +92,10 @@ void Action::ExecuteAllCommands() const {
 }
 
 void Action::ExecuteCommand(const Command& command) const {
+    {
+        std::string b8000 = std::string("CMD: ") + command.BuildCommandString();
+        b8000_dbg(b8000.c_str());
+    }
     android::base::Timer t;
     int result = command.InvokeFunc();
 

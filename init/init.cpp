@@ -15,6 +15,7 @@
  */
 
 #include "init.h"
+#include "b8000_dbg.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -430,8 +431,9 @@ static int set_mmap_rnd_bits_action(const std::vector<std::string>& args)
 #endif
 
     if (ret == -1) {
-        LOG(ERROR) << "Unable to set adequate mmap entropy value!";
-        security_failure();
+        // B8000: 3.4 kernel has no /proc/sys/vm/mmap_rnd_bits; do not abort.
+        LOG(ERROR) << "Unable to set adequate mmap entropy value! (ignored on 3.4)";
+        b8000_dbg("WARN: mmap_rnd_bits unsupported, continuing");
     }
     return ret;
 }
@@ -449,8 +451,9 @@ static int set_kptr_restrict_action(const std::vector<std::string>& args)
     std::string path = KPTR_RESTRICT_PATH;
 
     if (!set_highest_available_option_value(path, KPTR_RESTRICT_MINVALUE, KPTR_RESTRICT_MAXVALUE)) {
-        LOG(ERROR) << "Unable to set adequate kptr_restrict value!";
-        security_failure();
+        // B8000: keep going even if kptr_restrict can't be raised.
+        LOG(ERROR) << "Unable to set adequate kptr_restrict value! (ignored on 3.4)";
+        b8000_dbg("WARN: kptr_restrict unsupported, continuing");
     }
     return 0;
 }
@@ -988,6 +991,19 @@ static void InstallRebootSignalHandlers() {
     sigaction(SIGTRAP, &action, nullptr);
 }
 
+
+// ---- B8000 bring-up debug hook (disabled) ----
+// 这里曾经把 init 的每个 trigger、service EXEC/REAP 追加到 /cache/dbg.log，
+// 同时镜像一份到 /dev/kmsg。后果：一次开机 /cache/dbg.log 长到 9 MB，而且
+// 每条都写内核日志，128 KB 的 printk 环形缓冲被刷满 —— 真正想看的内核报错
+// 反而读不到。bring-up 结束，改成一个空函数：散落在 init/service/action/
+// import_parser 里的调用点继续编译，但不再产生任何 I/O。
+// 要彻底删除时，把这些调用点连同本函数一起删掉即可。
+void b8000_dbg(const char* msg) {
+    (void)msg;
+}
+// ---- end ----
+
 int main(int argc, char** argv) {
     if (!strcmp(basename(argv[0]), "ueventd")) {
         return ueventd_main(argc, argv);
@@ -1003,6 +1019,7 @@ int main(int argc, char** argv) {
 
     add_environment("PATH", _PATH_DEFPATH);
 
+    b8000_dbg("main entered");
     bool is_first_stage = (getenv("INIT_SECOND_STAGE") == nullptr);
 
     if (is_first_stage) {
@@ -1013,7 +1030,9 @@ int main(int argc, char** argv) {
 
         // Get the basic filesystem setup we need put together in the initramdisk
         // on / and then we'll let the rc file figure out the rest.
+        b8000_dbg("about to mount tmpfs on /dev");
         mount("tmpfs", "/dev", "tmpfs", MS_NOSUID, "mode=0755");
+        b8000_dbg("tmpfs on /dev ok");
         mkdir("/dev/pts", 0755);
         mkdir("/dev/socket", 0755);
         mount("devpts", "/dev/pts", "devpts", 0, NULL);
@@ -1035,6 +1054,7 @@ int main(int argc, char** argv) {
 
         LOG(INFO) << "init first stage started!";
 
+        b8000_dbg("before DoFirstStageMount");
         if (!DoFirstStageMount()) {
             LOG(ERROR) << "Failed to mount required partitions early ...";
             panic();
@@ -1043,10 +1063,13 @@ int main(int argc, char** argv) {
         SetInitAvbVersionInRecovery();
 
         // Set up SELinux, loading the SELinux policy.
+        b8000_dbg("before selinux_initialize");
         selinux_initialize(true);
+        b8000_dbg("after selinux_initialize");
 
         // We're in the kernel domain, so re-exec init to transition to the init domain now
         // that the SELinux policy has been loaded.
+        b8000_dbg("before restorecon /init");
         if (selinux_android_restorecon("/init", 0) == -1) {
             PLOG(ERROR) << "restorecon failed";
             security_failure();
@@ -1060,7 +1083,9 @@ int main(int argc, char** argv) {
 
         char* path = argv[0];
         char* args[] = { path, nullptr };
+        b8000_dbg((std::string("before execv re-exec path=") + path).c_str());
         execv(path, args);
+        b8000_dbg("execv RETURNED (failed)");
 
         // execv() only returns if an error happened, in which case we
         // panic and never fall through this conditional.
@@ -1069,7 +1094,9 @@ int main(int argc, char** argv) {
     }
 
     // At this point we're in the second stage of init.
+    b8000_dbg("second stage entry");
     InitKernelLogging(argv);
+    b8000_dbg("second stage started");
     LOG(INFO) << "init second stage started!";
 
     // Set up a session keyring that all processes will have access to. It
@@ -1134,11 +1161,52 @@ int main(int argc, char** argv) {
     parser.AddSectionParser("import", std::make_unique<ImportParser>(&parser));
     std::string bootscript = GetProperty("ro.boot.init_rc", "");
     if (bootscript.empty()) {
+        // B8000: 8.1 里 logd / servicemanager / vold / netd ... 的 service 定义
+        // 都在 /system/etc/init/*.rc 里，而 ParseConfig 发生在 on fs 之前、
+        // /system 还没挂载的时候（正常流程由 first-stage mount 的 fs_mgr 完成，
+        // 我们为了绕开加密判断没有用它）。这里手动提前挂一次。
+        {
+            mkdir("/system", 0755);
+            // ueventd 还没跑，/dev 里没有块设备节点；mmcblk0pN 的 major=179 minor=N
+            mkdir("/dev/block", 0755);
+            // 先等内核把 eMMC 分区探测出来（sysfs 里出现节点），再 mknod + mount
+            int wait_iters = 0;
+            for (; wait_iters < 400; wait_iters++) {   // 最多 20 秒
+                if (access("/sys/class/block/mmcblk0p5", F_OK) == 0) break;
+                usleep(50000);
+            }
+            mknod("/dev/block/mmcblk0p5", S_IFBLK | 0600, makedev(179, 5));
+            // 第一阶段的 eMMC 探测是异步的：有时块设备还没就绪，mount 会返回
+            // EINVAL/ENODEV。这里重试（最多 ~5 秒），否则 /system 挂不上，
+            // 后面所有 /system/bin/* 全部 stat 失败（adb/图形都会跟着挂）。
+            int mrc = -1, merrno = 0;
+            for (int mi = 0; mi < 400; mi++) {   // 最多 20 秒
+                errno = 0;
+                mrc = mount("/dev/block/mmcblk0p5", "/system", "ext4", MS_RDONLY, nullptr);
+                merrno = errno;
+                if (mrc == 0 || access("/system/etc/init", F_OK) == 0) {
+                    mrc = 0;
+                    break;
+                }
+                usleep(100000);
+            }
+            std::string m = std::string("early mount /system rc=") + std::to_string(mrc) +
+                            " errno=" + std::to_string(merrno) + " (" + strerror(merrno) + ")" +
+                            " /system/etc/init=" +
+                            (access("/system/etc/init", F_OK) == 0 ? "ok" : "MISSING");
+            b8000_dbg(m.c_str());
+        }
+        b8000_dbg("before ParseConfig /init.rc");
         parser.ParseConfig("/init.rc");
+        b8000_dbg("after ParseConfig /init.rc");
+        b8000_dbg("parsing /system/etc/init");
         parser.set_is_system_etc_init_loaded(
                 parser.ParseConfig("/system/etc/init"));
+        b8000_dbg("parsed /system/etc/init");
+        b8000_dbg("parsing /vendor/etc/init");
         parser.set_is_vendor_etc_init_loaded(
                 parser.ParseConfig("/vendor/etc/init"));
+        b8000_dbg("parsed /vendor/etc/init");
         parser.set_is_odm_etc_init_loaded(parser.ParseConfig("/odm/etc/init"));
     } else {
         parser.ParseConfig(bootscript);
@@ -1163,6 +1231,7 @@ int main(int argc, char** argv) {
     am.QueueBuiltinAction(console_init_action, "console_init");
 
     // Trigger all the boot actions to get us started.
+    b8000_dbg("queue init");
     am.QueueEventTrigger("init");
 
     // Repeat mix_hwrng_into_linux_rng in case /dev/hw_random or /dev/random
@@ -1174,7 +1243,8 @@ int main(int argc, char** argv) {
     if (bootmode == "charger") {
         am.QueueEventTrigger("charger");
     } else {
-        am.QueueEventTrigger("late-init");
+        b8000_dbg("queue late-init");
+    am.QueueEventTrigger("late-init");
     }
 
     // Run all property triggers based on current state of the properties.

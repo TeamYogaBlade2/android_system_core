@@ -71,6 +71,7 @@ cc_library {
         "strdup8to16.c",
         "strlcpy.c",
         "threads.c",
+        "b8000_mtk_shim.c",
     ],
 
     target: {

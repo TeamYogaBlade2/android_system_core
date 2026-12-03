@@ -19,6 +19,7 @@
 #include <android-base/logging.h>
 
 #include "util.h"
+#include "b8000_dbg.h"
 
 namespace android {
 namespace init {
@@ -38,6 +39,7 @@ bool ImportParser::ParseSection(std::vector<std::string>&& args, const std::stri
     }
 
     LOG(INFO) << "Added '" << conf_file << "' to import list";
+    { std::string b = std::string("import requested: ") + conf_file; b8000_dbg(b.c_str()); }
     if (filename_.empty()) filename_ = filename;
     imports_.emplace_back(std::move(conf_file), line);
     return true;
@@ -50,6 +52,9 @@ void ImportParser::EndFile() {
         if (!parser_->ParseConfig(import)) {
             PLOG(ERROR) << filename_ << ": " << line_num << ": Could not import file '" << import
                         << "'";
+            { std::string b = std::string("import FAILED: ") + import; b8000_dbg(b.c_str()); }
+        } else {
+            { std::string b = std::string("import ok: ") + import; b8000_dbg(b.c_str()); }
         }
     }
 }

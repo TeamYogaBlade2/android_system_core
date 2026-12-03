@@ -16,6 +16,7 @@
 
 #include "service.h"
 
+#include <ctype.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <linux/securebits.h>
@@ -41,6 +42,7 @@
 #include <selinux/selinux.h>
 #include <system/thread_defs.h>
 
+#include "b8000_dbg.h"
 #include "init.h"
 #include "property_service.h"
 #include "util.h"
@@ -231,6 +233,11 @@ void Service::KillProcessGroup(int signal) {
     // This is true regardless of which signal was sent.
     // These functions handle their own logging, so no additional logging is needed.
     if (!process_cgroup_empty_) {
+        {
+            char kb[192];
+            snprintf(kb, sizeof(kb), "KILLPG name=%s pid=%d sig=%d", name_.c_str(), pid_, signal);
+            b8000_dbg(kb);
+        }
         LOG(INFO) << "Sending signal " << signal << " to service '" << name_ << "' (pid " << pid_
                   << ") process group...";
         int r;
@@ -277,7 +284,14 @@ void Service::SetProcessAttributes() {
     }
     if (!seclabel_.empty()) {
         if (setexeccon(seclabel_.c_str()) < 0) {
-            PLOG(FATAL) << "cannot setexeccon('" << seclabel_ << "') for " << name_;
+            // B8000: bring-up 期间不要 FATAL，否则服务会一直 abort，
+            // 串口/shell 永远起不来（而且只在 kmsg 里可见）。
+            int se_errno = errno;
+            PLOG(ERROR) << "cannot setexeccon('" << seclabel_ << "') for " << name_;
+            char b[256];
+            snprintf(b, sizeof(b), "SETEXECCON FAILED name=%s seclabel=%s errno=%d (%s)",
+                     name_.c_str(), seclabel_.c_str(), se_errno, strerror(se_errno));
+            b8000_dbg(b);
         }
     }
     if (priority_ != 0) {
@@ -708,6 +722,12 @@ bool Service::Start() {
         int console_fd = open(console_.c_str(), O_RDWR | O_CLOEXEC);
         if (console_fd < 0) {
             PLOG(ERROR) << "service '" << name_ << "' couldn't open console '" << console_ << "'";
+            {
+                char cb[256];
+                snprintf(cb, sizeof(cb), "CONSOLE OPEN FAILED name=%s console=%s errno=%d (%s)",
+                         name_.c_str(), console_.c_str(), errno, strerror(errno));
+                b8000_dbg(cb);
+            }
             flags_ |= SVC_DISABLED;
             return false;
         }
@@ -717,6 +737,11 @@ bool Service::Start() {
     struct stat sb;
     if (stat(args_[0].c_str(), &sb) == -1) {
         PLOG(ERROR) << "cannot find '" << args_[0] << "', disabling '" << name_ << "'";
+        {
+            std::string e = "EXEC stat FAILED '" + args_[0] + "' errno=" +
+                            std::to_string(errno) + " (" + strerror(errno) + ")";
+            b8000_dbg(e.c_str());
+        }
         flags_ |= SVC_DISABLED;
         return false;
     }
@@ -727,11 +752,21 @@ bool Service::Start() {
     } else {
         scon = ComputeContextFromExecutable(name_, args_[0]);
         if (scon == "") {
+            b8000_dbg("EXEC scon EMPTY -> service disabled");
             return false;
         }
     }
 
     LOG(INFO) << "starting service '" << name_ << "'...";
+
+    // B8000: 把要 exec 的完整 argv 和算出来的 SELinux 域记下来，
+    // 用来确认 (a) exec 的引号到底有没有被保留 (b) 域是否为空
+    {
+        std::string a = "EXEC [" + name_ + "] argv[" + std::to_string(args_.size()) + "] scon=" +
+                        (seclabel_.empty() ? "<computed>" : seclabel_) + " :";
+        for (const auto& s : args_) a += " [" + s + "]";
+        b8000_dbg(a.c_str());
+    }
 
     pid_t pid = -1;
     if (namespace_flags_) {
@@ -804,7 +839,17 @@ bool Service::Start() {
         SetProcessAttributes();
 
         if (!ExpandArgsAndExecve(args_)) {
+            int exec_errno = errno;
             PLOG(ERROR) << "cannot execve('" << args_[0] << "')";
+            // B8000: 子进程里把 execve 的 errno 直接落到 /cache/dbg.log
+            {
+                std::string e = "EXEC FAILED '" + args_[0] + "' errno=" +
+                                std::to_string(exec_errno) + " (" +
+                                strerror(exec_errno) + ")";
+                b8000_dbg(e.c_str());
+            }
+        } else {
+            b8000_dbg("EXEC ok (execve returned, impossible)");
         }
 
         _exit(127);
@@ -885,6 +930,11 @@ void Service::Reset() {
 }
 
 void Service::Stop() {
+    {
+        char sb[160];
+        snprintf(sb, sizeof(sb), "STOP name=%s pid=%d", name_.c_str(), pid_);
+        b8000_dbg(sb);
+    }
     StopOrReset(SVC_DISABLED);
 }
 
@@ -950,12 +1000,23 @@ void Service::StopOrReset(int how) {
 }
 
 void Service::ZapStdio() const {
-    int fd;
-    fd = open("/dev/null", O_RDWR);
+    // B8000 bring-up: 把服务的 stdin/stdout/stderr 落到 /cache/svc-<name>.log。
+    // 8.1 的服务崩溃时日志只进 logd，而 logd 本身可能没起来 → 全进 /dev/null。
+    std::string safe;
+    for (char c : name_) safe += (isalnum(static_cast<unsigned char>(c)) ? c : '_');
+    if (safe.size() > 40) safe.resize(40);
+    // 例外：zygote 在 forkSystemServer 时会枚举自己的所有 fd，并且要求
+    // 每个 fd 的路径在 FileDescriptorWhitelist 里（/dev/null、/dev/log/* 等）。
+    // /cache/svc-*.log 不在白名单 → "Unable to construct file descriptor table"
+    // → RuntimeAbort。所以 zygote 必须保持 /dev/null。
+    std::string path = (name_ == "zygote") ? std::string("/dev/null")
+                                           : "/cache/svc-" + safe + ".log";
+    int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) fd = open("/dev/null", O_RDWR);
     dup2(fd, 0);
     dup2(fd, 1);
     dup2(fd, 2);
-    close(fd);
+    if (fd > STDERR_FILENO) close(fd);
 }
 
 void Service::OpenConsole() const {
@@ -1191,6 +1252,16 @@ bool ServiceManager::ReapOneProcess() {
     }
 
     auto status = siginfo.si_status;
+    {
+        // B8000: 记录每个被回收进程的退出原因（zygote 反复重启时非常关键）
+        char rb[320];
+        snprintf(rb, sizeof(rb), "REAP %s si_code=%d si_status=%d WIFEXITED=%d WIFSIGNALED=%d sig=%d",
+                 name.c_str(), siginfo.si_code, status,
+                 WIFEXITED(status) ? 1 : 0,
+                 WIFSIGNALED(status) ? 1 : 0,
+                 WIFSIGNALED(status) ? WTERMSIG(status) : 0);
+        b8000_dbg(rb);
+    }
     if (WIFEXITED(status)) {
         LOG(INFO) << name << " exited with status " << WEXITSTATUS(status) << wait_string;
     } else if (WIFSIGNALED(status)) {
