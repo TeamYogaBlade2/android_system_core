@@ -205,10 +205,22 @@ bool BatteryMonitor::update(void) {
     props.batteryLevel = mBatteryFixedCapacity ?
         mBatteryFixedCapacity :
         getIntField(mHealthdConfig->batteryCapacityPath);
-    props.batteryVoltage = getIntField(mHealthdConfig->batteryVoltagePath) / 1000;
+    // B8000: the MTK 3.4 bq24196 driver exposes batt_vol in mV instead of the
+    // standard voltage_now (uV).  Keep the standard node working unchanged.
+    {
+        int raw = getIntField(mHealthdConfig->batteryVoltagePath);
+        props.batteryVoltage =
+            (mHealthdConfig->batteryVoltagePath.find("batt_vol") >= 0) ? raw
+                                                                       : raw / 1000;
+    }
 
-    if (!mHealthdConfig->batteryCurrentNowPath.isEmpty())
-        props.batteryCurrent = getIntField(mHealthdConfig->batteryCurrentNowPath) / 1000;
+    if (!mHealthdConfig->batteryCurrentNowPath.isEmpty()) {
+        // B8000: BatteryAverageCurrent is in mA, current_now in uA.
+        int raw = getIntField(mHealthdConfig->batteryCurrentNowPath);
+        props.batteryCurrent =
+            (mHealthdConfig->batteryCurrentNowPath.find("BatteryAverageCurrent") >= 0)
+                ? raw : raw / 1000;
+    }
 
     if (!mHealthdConfig->batteryFullChargePath.isEmpty())
         props.batteryFullCharge = getIntField(mHealthdConfig->batteryFullChargePath);
@@ -368,8 +380,11 @@ status_t BatteryMonitor::getProperty(int id, struct BatteryProperty *val) {
 
     case BATTERY_PROP_CURRENT_NOW:
         if (!mHealthdConfig->batteryCurrentNowPath.isEmpty()) {
+            int64_t raw = getIntField(mHealthdConfig->batteryCurrentNowPath);
+            // B8000: BatteryAverageCurrent is mA, the property is uA.
             val->valueInt64 =
-                getIntField(mHealthdConfig->batteryCurrentNowPath);
+                (mHealthdConfig->batteryCurrentNowPath.find("BatteryAverageCurrent") >= 0)
+                    ? raw * 1000 : raw;
             ret = NO_ERROR;
         } else {
             ret = NAME_NOT_FOUND;
@@ -378,8 +393,11 @@ status_t BatteryMonitor::getProperty(int id, struct BatteryProperty *val) {
 
     case BATTERY_PROP_CURRENT_AVG:
         if (!mHealthdConfig->batteryCurrentAvgPath.isEmpty()) {
+            int64_t raw = getIntField(mHealthdConfig->batteryCurrentAvgPath);
+            // B8000: BatteryAverageCurrent is mA, the property is uA.
             val->valueInt64 =
-                getIntField(mHealthdConfig->batteryCurrentAvgPath);
+                (mHealthdConfig->batteryCurrentAvgPath.find("BatteryAverageCurrent") >= 0)
+                    ? raw * 1000 : raw;
             ret = NO_ERROR;
         } else {
             ret = NAME_NOT_FOUND;
@@ -563,8 +581,16 @@ void BatteryMonitor::init(struct healthd_config *hc) {
                     path.clear();
                     path.appendFormat("%s/%s/current_now",
                                       POWER_SUPPLY_SYSFS_PATH, name);
-                    if (access(path, R_OK) == 0)
+                    if (access(path, R_OK) == 0) {
                         mHealthdConfig->batteryCurrentNowPath = path;
+                    } else {
+                        // B8000: MTK driver exposes BatteryAverageCurrent (mA).
+                        path.clear();
+                        path.appendFormat("%s/%s/BatteryAverageCurrent",
+                                          POWER_SUPPLY_SYSFS_PATH, name);
+                        if (access(path, R_OK) == 0)
+                            mHealthdConfig->batteryCurrentNowPath = path;
+                    }
                 }
 
                 if (mHealthdConfig->batteryCycleCountPath.isEmpty()) {
@@ -579,8 +605,16 @@ void BatteryMonitor::init(struct healthd_config *hc) {
                     path.clear();
                     path.appendFormat("%s/%s/current_avg",
                                       POWER_SUPPLY_SYSFS_PATH, name);
-                    if (access(path, R_OK) == 0)
+                    if (access(path, R_OK) == 0) {
                         mHealthdConfig->batteryCurrentAvgPath = path;
+                    } else {
+                        // B8000: MTK driver exposes BatteryAverageCurrent (mA).
+                        path.clear();
+                        path.appendFormat("%s/%s/BatteryAverageCurrent",
+                                          POWER_SUPPLY_SYSFS_PATH, name);
+                        if (access(path, R_OK) == 0)
+                            mHealthdConfig->batteryCurrentAvgPath = path;
+                    }
                 }
 
                 if (mHealthdConfig->batteryChargeCounterPath.isEmpty()) {
